@@ -1,0 +1,215 @@
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.9.4'
+      - name: write sources
+        run: |
+          mkdir -p src/main/java/warm/slateesp src/main/resources/assets/slateesp/lang
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'slateesp'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version '1.20-SNAPSHOT'
+          }
+          version = '1.0.0'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.1'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.116.19+1.21.1'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "slateesp",
+            "version": "1.0.0",
+            "name": "Slate ESP",
+            "environment": "client",
+            "entrypoints": { "client": ["warm.slateesp.SlateEsp"] },
+            "depends": { "minecraft": "~1.21.1", "fabricloader": ">=0.16.0", "fabric-api": "*" }
+          }
+          EOF
+
+          cat > src/main/resources/assets/slateesp/lang/en_us.json <<'EOF'
+          { "key.slateesp.toggle": "Slate ESP on/off", "category.slateesp": "Slate ESP" }
+          EOF
+
+          cat > src/main/java/warm/slateesp/SlateEsp.java <<'EOF'
+          package warm.slateesp;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import com.mojang.blaze3d.systems.RenderSystem;
+          import com.mojang.blaze3d.vertex.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.GameRenderer;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.level.ChunkPos;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.level.block.RotatedPillarBlock;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.level.chunk.LevelChunk;
+          import net.minecraft.world.level.chunk.LevelChunkSection;
+          import net.minecraft.world.phys.Vec3;
+          import org.joml.Matrix4f;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.*;
+
+          public class SlateEsp implements ClientModInitializer {
+              private static final int RADIUS = 6;          // радиус поиска в чанках
+              private static final int CHUNKS_PER_TICK = 8;
+              private static final int MAX_PER_CHUNK = 500;
+
+              private final Map<Long, List<BlockPos>> found = new HashMap<>();
+              private boolean enabled = false;
+              private int cursor = 0;
+              private Object lastLevel = null;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyMapping key = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.slateesp.toggle", InputConstants.Type.KEYSYM,
+                          GLFW.GLFW_KEY_EQUAL, "category.slateesp"));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (key.consumeClick()) {
+                          enabled = !enabled;
+                          found.clear();
+                          cursor = 0;
+                          if (mc.player != null) {
+                              mc.player.displayClientMessage(
+                                      Component.literal("Slate ESP: " + (enabled ? "ON" : "OFF")), true);
+                          }
+                      }
+                      if (enabled) scan(mc);
+                  });
+
+                  WorldRenderEvents.AFTER_TRANSLUCENT.register(this::render);
+              }
+
+              private static boolean isRotated(BlockState state) {
+                  return state.is(Blocks.DEEPSLATE)
+                          && state.getValue(RotatedPillarBlock.AXIS) != Direction.Axis.Y;
+              }
+
+              private void scan(Minecraft mc) {
+                  if (mc.level == null || mc.player == null) return;
+                  if (mc.level != lastLevel) {
+                      found.clear();
+                      lastLevel = mc.level;
+                  }
+
+                  ChunkPos center = mc.player.chunkPosition();
+                  found.keySet().removeIf(k -> Math.abs(ChunkPos.getX(k) - center.x) > RADIUS
+                          || Math.abs(ChunkPos.getZ(k) - center.z) > RADIUS);
+
+                  int side = RADIUS * 2 + 1;
+                  for (int n = 0; n < CHUNKS_PER_TICK; n++) {
+                      int cx = center.x - RADIUS + cursor % side;
+                      int cz = center.z - RADIUS + cursor / side;
+                      cursor = (cursor + 1) % (side * side);
+
+                      long id = ChunkPos.asLong(cx, cz);
+                      LevelChunk chunk = mc.level.getChunkSource().getChunkNow(cx, cz);
+                      if (chunk == null) {
+                          found.remove(id);
+                          continue;
+                      }
+
+                      List<BlockPos> list = new ArrayList<>();
+                      LevelChunkSection[] sections = chunk.getSections();
+                      for (int i = 0; i < sections.length && list.size() < MAX_PER_CHUNK; i++) {
+                          if (!sections[i].maybeHas(SlateEsp::isRotated)) continue;
+                          int baseY = chunk.getSectionYFromSectionIndex(i) << 4;
+                          for (int x = 0; x < 16; x++)
+                              for (int y = 0; y < 16; y++)
+                                  for (int z = 0; z < 16; z++)
+                                      if (list.size() < MAX_PER_CHUNK && isRotated(sections[i].getBlockState(x, y, z)))
+                                          list.add(new BlockPos((cx << 4) + x, baseY + y, (cz << 4) + z));
+                      }
+                      found.put(id, list);
+                  }
+              }
+
+              private void render(WorldRenderContext context) {
+                  if (!enabled || found.values().stream().allMatch(List::isEmpty)) return;
+
+                  Vec3 cam = context.camera().getPosition();
+                  Matrix4f matrix = context.matrixStack().last().pose();
+
+                  RenderSystem.setShader(GameRenderer::getPositionColorShader);
+                  RenderSystem.disableDepthTest();
+                  BufferBuilder buffer = Tesselator.getInstance()
+                          .begin(VertexFormat.Mode.DEBUG_LINES, DefaultVertexFormat.POSITION_COLOR);
+
+                  for (List<BlockPos> list : found.values()) {
+                      for (BlockPos p : list) {
+                          box(buffer, matrix,
+                                  (float) (p.getX() - cam.x),
+                                  (float) (p.getY() - cam.y),
+                                  (float) (p.getZ() - cam.z));
+                      }
+                  }
+
+                  MeshData mesh = buffer.build();
+                  if (mesh != null) BufferUploader.drawWithShader(mesh);
+                  RenderSystem.enableDepthTest();
+              }
+
+              // 12 рёбер куба: из каждой вершины вдоль каждой оси
+              private static void box(BufferBuilder b, Matrix4f m, float x, float y, float z) {
+                  for (int i = 0; i < 8; i++) {
+                      for (int bit = 1; bit <= 4; bit <<= 1) {
+                          if ((i & bit) != 0) continue;
+                          vertex(b, m, x, y, z, i);
+                          vertex(b, m, x, y, z, i | bit);
+                      }
+                  }
+              }
+
+              private static void vertex(BufferBuilder b, Matrix4f m, float x, float y, float z, int i) {
+                  b.addVertex(m, x + (i & 1), y + ((i >> 1) & 1), z + ((i >> 2) & 1))
+                          .setColor(0, 255, 255, 255);
+              }
+          }
+          EOF
+      - name: build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slateesp
+          path: build/libs/*.jar
