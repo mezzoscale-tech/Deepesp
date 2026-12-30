@@ -34,7 +34,7 @@ jobs:
           plugins {
               id 'net.fabricmc.fabric-loom-remap' version '1.20-SNAPSHOT'
           }
-          version = '1.0.0'
+          version = '3.0.0'
           dependencies {
               minecraft 'com.mojang:minecraft:1.21.11'
               mappings loom.officialMojangMappings()
@@ -48,7 +48,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "slateesp",
-            "version": "1.0.0",
+            "version": "3.0.0",
             "name": "Slate ESP",
             "environment": "client",
             "entrypoints": { "client": ["warm.slateesp.SlateEsp"] },
@@ -57,7 +57,7 @@ jobs:
           EOF
 
           cat > src/main/resources/assets/slateesp/lang/en_us.json <<'EOF'
-          { "key.slateesp.toggle": "Slate ESP on/off", "key.category.slateesp.main": "Slate ESP" }
+          { "key.slateesp.toggle": "Slate ESP on/off", "key.slateesp.gui": "Slate ESP menu", "key.category.slateesp.main": "Slate ESP" }
           EOF
 
           cat > src/main/java/warm/slateesp/SlateEsp.java <<'EOF'
@@ -67,64 +67,199 @@ jobs:
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.DeltaTracker;
           import net.minecraft.client.KeyMapping;
           import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.KeyEvent;
+          import net.minecraft.client.input.MouseButtonEvent;
           import net.minecraft.core.BlockPos;
           import net.minecraft.core.Direction;
+          import net.minecraft.core.registries.BuiltInRegistries;
           import net.minecraft.gizmos.GizmoStyle;
           import net.minecraft.gizmos.Gizmos;
           import net.minecraft.network.chat.Component;
           import net.minecraft.resources.Identifier;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.item.ItemStack;
           import net.minecraft.world.level.ChunkPos;
+          import net.minecraft.world.level.block.Block;
           import net.minecraft.world.level.block.Blocks;
           import net.minecraft.world.level.block.RotatedPillarBlock;
           import net.minecraft.world.level.block.state.BlockState;
           import net.minecraft.world.level.chunk.LevelChunk;
           import net.minecraft.world.level.chunk.LevelChunkSection;
           import net.minecraft.world.phys.AABB;
+          import net.minecraft.world.phys.Vec3;
           import org.lwjgl.glfw.GLFW;
 
+          import java.io.IOException;
+          import java.io.Reader;
+          import java.io.Writer;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
           import java.util.*;
 
           public class SlateEsp implements ClientModInitializer {
               private static final int CHUNKS_PER_TICK = 48;
-              private static final int MAX_PER_CHUNK = 500;
-              private static final int MAX_DRAW = 10000;    // чтобы телефон не умер
+              private static final int MAX_STORE = 150000;   // чтобы хватило памяти телефона
 
-              private record Hit(AABB box, int color) {}
+              private static final int CYAN = 0xFF00FFFF;
+              private static final int[] PALETTE = {
+                      0xFFFF9900, 0xFF00FFFF, 0xFFFF3040, 0xFF40FF40, 0xFFFFFF30,
+                      0xFFFF40FF, 0xFF4080FF, 0xFFFFFFFF, 0xFFA040FF};
+              private static final String[] PANELS = {"ПОИСК", "ВИД", "HUD"};
 
+              private enum Module {
+                  ESP(0, "ESP", false),
+                  ROTATED(0, "Повёрнутый сланец", true),
+                  TRACERS(0, "Трейсеры", false),
+                  BRIGHT(1, "Fullbright", false),
+                  COORDS(2, "Координаты", true),
+                  FPS(2, "FPS", true),
+                  COUNT(2, "Счётчик", true),
+                  LIST(2, "Список модов", true);
+
+                  final int panel;
+                  final String title;
+                  boolean on;
+
+                  Module(int panel, String title, boolean on) {
+                      this.panel = panel;
+                      this.title = title;
+                      this.on = on;
+                  }
+              }
+
+              private enum Setting {
+                  RANGE("Дальность", 0, "авто", "2 чанка", "4 чанка", "8 чанков", "12 чанков", "16 чанков"),
+                  HEIGHT("Высота", 0, "любая", "ниже Y=0", "±8 от меня", "±24 от меня"),
+                  LIMIT("Лимит рамок", 2, "1000", "3000", "10000", "30000"),
+                  WIDTH("Толщина рамки", 1, "1", "2", "3", "5"),
+                  ALPHA("Яркость", 0, "100%", "70%", "40%"),
+                  FILL("Заливка", 0, "нет", "есть"),
+                  WALLS("Сквозь стены", 0, "да", "нет"),
+                  T_COUNT("Трейсеров", 2, "10", "50", "150", "500"),
+                  T_WIDTH("Толщина трейсера", 0, "1", "2", "3", "5"),
+                  T_FROM("Трейсер из", 0, "прицела", "ног"),
+                  T_COLOR("Цвет трейсера", 0, "как блок", "белый", "радуга");
+
+                  final String title;
+                  final String[] values;
+                  int index;
+
+                  Setting(String title, int index, String... values) {
+                      this.title = title;
+                      this.index = index;
+                      this.values = values;
+                  }
+
+                  String value() { return values[index]; }
+              }
+
+              private record Hit(AABB box, Block block, boolean rotated) {}
+
+              private final Map<Block, Integer> selected = new LinkedHashMap<>();   // блок и его цвет
               private final Map<Long, List<Hit>> found = new HashMap<>();
-              private boolean enabled = false;
+              private final List<Hit> nearest = new ArrayList<>();   // цели для трейсеров
+              private final Map<String, Integer> counts = new HashMap<>();
               private int cursor = 0;
               private Object lastLevel = null;
+              private boolean addedVision = false;
+              private KeyMapping espKey, guiKey;
 
               @Override
               public void onInitializeClient() {
+                  load();
                   KeyMapping.Category category = KeyMapping.Category.register(
                           Identifier.fromNamespaceAndPath("slateesp", "main"));
-                  KeyMapping key = KeyBindingHelper.registerKeyBinding(new KeyMapping(
-                          "key.slateesp.toggle", InputConstants.Type.KEYSYM,
-                          GLFW.GLFW_KEY_EQUAL, category));
+                  espKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.slateesp.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_EQUAL, category));
+                  guiKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.slateesp.gui", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, category));
 
-                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-                      while (key.consumeClick()) {
-                          enabled = !enabled;
-                          found.clear();
-                          cursor = 0;
-                          if (mc.player != null) {
-                              mc.player.displayClientMessage(
-                                      Component.literal("Slate ESP: " + (enabled ? "ON" : "OFF")), true);
-                          }
-                      }
-                      if (enabled) {
-                          scan(mc);
-                          draw(mc);
-                      }
-                  });
+                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+                  WorldRenderEvents.BEFORE_DEBUG_RENDER.register(context -> tracers());
+                  HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("slateesp", "hud"), this::hud);
               }
 
-              private static boolean isTarget(BlockState state) {
-                  return state.is(Blocks.COBBLED_DEEPSLATE) || isRotated(state);
+              private void tick(Minecraft mc) {
+                  while (espKey.consumeClick()) {
+                      toggle(Module.ESP);
+                      if (mc.player != null) {
+                          mc.player.displayClientMessage(
+                                  Component.literal("Slate ESP: " + (Module.ESP.on ? "ON" : "OFF")), true);
+                      }
+                  }
+                  while (guiKey.consumeClick()) {
+                      mc.setScreen(new ClickGui());
+                  }
+                  fullbright(mc);
+                  if (mc.level == null || mc.player == null) return;
+                  if (Module.ESP.on) {
+                      scan(mc);
+                      draw(mc);
+                  }
+              }
+
+              private void toggle(Module m) {
+                  m.on = !m.on;
+                  if (m == Module.ESP || m == Module.ROTATED) rescan();
+                  save();
+              }
+
+              private void rescan() {
+                  found.clear();
+                  nearest.clear();
+                  counts.clear();
+                  cursor = 0;
+              }
+
+              private Block block(String id) {
+                  Identifier key = Identifier.tryParse(id);
+                  return key == null ? Blocks.AIR : BuiltInRegistries.BLOCK.getValue(key);
+              }
+
+              private static String path(Block block) {
+                  return BuiltInRegistries.BLOCK.getKey(block).getPath();
+              }
+
+              private static int defaultColor(Block block) {
+                  String p = path(block);
+                  if (p.contains("cobbled_deepslate")) return PALETTE[0];
+                  if (p.contains("diamond")) return PALETTE[1];
+                  if (p.contains("redstone")) return PALETTE[2];
+                  if (p.contains("emerald")) return PALETTE[3];
+                  if (p.contains("gold")) return PALETTE[4];
+                  if (p.contains("lapis")) return PALETTE[6];
+                  return PALETTE[Math.floorMod(p.hashCode(), PALETTE.length)];
+              }
+
+              private void select(Block block) {
+                  if (block != Blocks.AIR) selected.put(block, defaultColor(block));
+              }
+
+              // fullbright через ночное зрение, только на твоём клиенте
+              private void fullbright(Minecraft mc) {
+                  if (mc.player == null) {
+                      addedVision = false;
+                      return;
+                  }
+                  if (Module.BRIGHT.on) {
+                      if (!mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
+                          mc.player.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, -1, 0, false, false, false));
+                          addedVision = true;
+                      }
+                  } else if (addedVision) {
+                      mc.player.removeEffect(MobEffects.NIGHT_VISION);
+                      addedVision = false;
+                  }
               }
 
               private static boolean isRotated(BlockState state) {
@@ -132,22 +267,28 @@ jobs:
                           && state.getValue(RotatedPillarBlock.AXIS) != Direction.Axis.Y;
               }
 
+              private boolean isTarget(BlockState state) {
+                  return (Module.ROTATED.on && isRotated(state))
+                          || (!state.isAir() && selected.containsKey(state.getBlock()));
+              }
+
               private void scan(Minecraft mc) {
-                  if (mc.level == null || mc.player == null) return;
                   if (mc.level != lastLevel) {
-                      found.clear();
+                      rescan();
                       lastLevel = mc.level;
                   }
 
                   ChunkPos center = mc.player.chunkPosition();
-                  // радиус равен твоей дальности прорисовки
-                  int radius = mc.options.getEffectiveRenderDistance() + 1;
+                  int auto = mc.options.getEffectiveRenderDistance() + 1;
+                  int[] ranges = {auto, 2, 4, 8, 12, 16};
+                  int radius = Math.min(auto, ranges[Setting.RANGE.index]);
                   found.keySet().removeIf(k -> Math.abs(ChunkPos.getX(k) - center.x) > radius
                           || Math.abs(ChunkPos.getZ(k) - center.z) > radius);
 
                   int side = radius * 2 + 1;
+                  int perChunk = Math.max(100, Math.min(2000, MAX_STORE / (side * side)));
                   cursor %= side * side;
-                  for (int n = 0; n < CHUNKS_PER_TICK; n++) {
+                  for (int n = 0; n < Math.min(CHUNKS_PER_TICK, side * side); n++) {
                       int cx = center.x - radius + cursor % side;
                       int cz = center.z - radius + cursor / side;
                       cursor = (cursor + 1) % (side * side);
@@ -161,18 +302,17 @@ jobs:
 
                       List<Hit> list = new ArrayList<>();
                       LevelChunkSection[] sections = chunk.getSections();
-                      for (int i = 0; i < sections.length && list.size() < MAX_PER_CHUNK; i++) {
-                          if (!sections[i].maybeHas(SlateEsp::isTarget)) continue;
+                      for (int i = 0; i < sections.length && list.size() < perChunk; i++) {
+                          if (!sections[i].maybeHas(this::isTarget)) continue;
                           int baseY = chunk.getSectionYFromSectionIndex(i) << 4;
                           for (int x = 0; x < 16; x++)
                               for (int y = 0; y < 16; y++)
                                   for (int z = 0; z < 16; z++) {
                                       BlockState state = sections[i].getBlockState(x, y, z);
-                                      if (list.size() >= MAX_PER_CHUNK || !isTarget(state)) continue;
+                                      if (list.size() >= perChunk || !isTarget(state)) continue;
                                       BlockPos pos = new BlockPos((cx << 4) + x, baseY + y, (cz << 4) + z);
-                                      // булыжник оранжевый, повёрнутый сланец голубой
-                                      list.add(new Hit(new AABB(pos),
-                                              state.is(Blocks.COBBLED_DEEPSLATE) ? 0xFFFF9900 : 0xFF00FFFF));
+                                      list.add(new Hit(new AABB(pos), state.getBlock(),
+                                              Module.ROTATED.on && isRotated(state)));
                                   }
                       }
                       if (list.isEmpty()) found.remove(id);
@@ -180,25 +320,421 @@ jobs:
                   }
               }
 
+              private boolean heightOk(Hit hit, int playerY) {
+                  double y = hit.box().minY;
+                  return switch (Setting.HEIGHT.index) {
+                      case 1 -> y < 0;
+                      case 2 -> Math.abs(y - playerY) <= 8;
+                      case 3 -> Math.abs(y - playerY) <= 24;
+                      default -> true;
+                  };
+              }
+
+              private int color(Hit hit) {
+                  return hit.rotated() ? CYAN : selected.getOrDefault(hit.block(), CYAN);
+              }
+
+              private static int withAlpha(int color, int alpha) {
+                  return (alpha << 24) | (color & 0xFFFFFF);
+              }
+
               // гизмо живут до следующего тика, поэтому отправляем их каждый тик
               private void draw(Minecraft mc) {
-                  if (mc.player == null) return;
                   ChunkPos c = mc.player.chunkPosition();
-                  // ближние чанки первыми, если блоков больше лимита
                   List<Long> keys = new ArrayList<>(found.keySet());
                   keys.sort(Comparator.comparingInt((Long k) -> {
                       int dx = ChunkPos.getX(k) - c.x, dz = ChunkPos.getZ(k) - c.z;
                       return dx * dx + dz * dz;
                   }));
 
+                  int limit = Integer.parseInt(Setting.LIMIT.value());
+                  int tracerLimit = Integer.parseInt(Setting.T_COUNT.value());
+                  float width = Float.parseFloat(Setting.WIDTH.value());
+                  int alpha = new int[] {255, 178, 102}[Setting.ALPHA.index];
+                  int playerY = mc.player.getBlockY();
+
+                  nearest.clear();
+                  counts.clear();
+                  int drawn = 0;
                   try (var ignored = mc.collectPerTickGizmos()) {
-                      int left = MAX_DRAW;
                       for (Long key : keys) {
                           for (Hit hit : found.get(key)) {
-                              if (left-- <= 0) return;
-                              Gizmos.cuboid(hit.box(), GizmoStyle.stroke(hit.color())).setAlwaysOnTop();
+                              if (!heightOk(hit, playerY)) continue;
+                              String name = hit.rotated() ? "Повёрнутый сланец" : hit.block().getName().getString();
+                              counts.merge(name, 1, Integer::sum);
+                              if (nearest.size() < tracerLimit) nearest.add(hit);
+                              if (drawn++ >= limit) continue;
+                              int color = color(hit);
+                              GizmoStyle style = Setting.FILL.index == 1
+                                      ? GizmoStyle.strokeAndFill(withAlpha(color, alpha), width, withAlpha(color, alpha / 4))
+                                      : GizmoStyle.stroke(withAlpha(color, alpha), width);
+                              var box = Gizmos.cuboid(hit.box(), style);
+                              if (Setting.WALLS.index == 0) box.setAlwaysOnTop();
                           }
                       }
+                  }
+              }
+
+              // трейсеры рисуются каждый кадр, чтобы не дёргались
+              private void tracers() {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!Module.ESP.on || !Module.TRACERS.on || mc.player == null) return;
+                  Vec3 start = Setting.T_FROM.index == 0
+                          ? mc.gameRenderer.getMainCamera().position().add(mc.player.getViewVector(1.0f))
+                          : mc.player.getPosition(mc.getDeltaTracker().getGameTimeDeltaPartialTick(true)).add(0, 0.05, 0);
+                  float width = Float.parseFloat(Setting.T_WIDTH.value());
+                  int i = 0;
+                  for (Hit hit : nearest) {
+                      int color = switch (Setting.T_COLOR.index) {
+                          case 1 -> 0xFFFFFFFF;
+                          case 2 -> accent(i++ % 50);
+                          default -> color(hit);
+                      };
+                      Gizmos.line(start, hit.box().getCenter(), color, width).setAlwaysOnTop();
+                  }
+              }
+
+              private static int accent(int offset) {
+                  float hue = ((System.currentTimeMillis() + offset * 120L) % 6000L) / 6000f;
+                  return 0xFF000000 | java.awt.Color.HSBtoRGB(hue, 0.55f, 1f);
+              }
+
+              private void hud(GuiGraphics g, DeltaTracker tick) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null || mc.options.hideGui) return;
+                  int y = 4;
+                  if (Module.FPS.on) y = line(g, mc, "FPS " + mc.getFps(), y, 0xFFFFFFFF);
+                  if (Module.COORDS.on) {
+                      BlockPos p = mc.player.blockPosition();
+                      y = line(g, mc, "XYZ " + p.getX() + " " + p.getY() + " " + p.getZ()
+                              + "  " + mc.player.getDirection().getName(), y, 0xFFFFFFFF);
+                  }
+                  if (Module.COUNT.on && Module.ESP.on) {
+                      List<Map.Entry<String, Integer>> top = new ArrayList<>(counts.entrySet());
+                      top.sort((a, b) -> b.getValue() - a.getValue());
+                      for (Map.Entry<String, Integer> e : top.subList(0, Math.min(5, top.size()))) {
+                          y = line(g, mc, e.getKey() + ": " + e.getValue(), y, 0xFFFFD080);
+                      }
+                  }
+                  if (Module.LIST.on) {
+                      int row = 4, i = 0;
+                      for (Module m : Module.values()) {
+                          if (!m.on || m.panel == 2) continue;
+                          int w = mc.font.width(m.title);
+                          int x = g.guiWidth() - w - 7;
+                          g.fill(x - 3, row - 2, g.guiWidth(), row + 10, 0x90101018);
+                          g.fill(g.guiWidth() - 2, row - 2, g.guiWidth(), row + 10, accent(i));
+                          g.drawString(mc.font, m.title, x, row, accent(i++));
+                          row += 12;
+                      }
+                  }
+              }
+
+              private int line(GuiGraphics g, Minecraft mc, String text, int y, int color) {
+                  g.fill(2, y - 2, 8 + mc.font.width(text), y + 10, 0x90101018);
+                  g.drawString(mc.font, text, 5, y, color);
+                  return y + 12;
+              }
+
+              private void preset(String name) {
+                  for (Block block : BuiltInRegistries.BLOCK) {
+                      String p = path(block);
+                      boolean match = switch (name) {
+                          case "ores" -> p.endsWith("_ore") || p.equals("ancient_debris");
+                          case "storage" -> p.endsWith("chest") || p.endsWith("shulker_box")
+                                  || p.equals("barrel") || p.equals("hopper")
+                                  || p.equals("dispenser") || p.equals("dropper") || p.endsWith("furnace");
+                          case "rare" -> p.endsWith("spawner") || p.equals("vault") || p.equals("end_portal_frame")
+                                  || p.equals("nether_portal") || p.equals("beacon");
+                          default -> p.equals("cobbled_deepslate") || p.equals("polished_deepslate")
+                                  || p.equals("chiseled_deepslate") || p.startsWith("cracked_deepslate");
+                      };
+                      if (match) select(block);
+                  }
+              }
+
+              private record Area(int x, int y, int w, int h, Runnable action) {
+                  boolean has(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+              }
+
+              // общая основа для экранов: кнопки, которые удобно тыкать пальцем
+              private abstract class Menu extends Screen {
+                  private final List<Area> areas = new ArrayList<>();
+
+                  Menu(String title) {
+                      super(Component.literal(title));
+                  }
+
+                  @Override
+                  public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                      g.fill(0, 0, width, height, 0xB0000000);
+                  }
+
+                  @Override
+                  public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                      super.render(g, mouseX, mouseY, delta);
+                      areas.clear();
+                      draw(g, mouseX, mouseY);
+                  }
+
+                  abstract void draw(GuiGraphics g, int mouseX, int mouseY);
+
+                  void button(GuiGraphics g, int mouseX, int mouseY, int x, int y, int w, String label,
+                              boolean on, Runnable action) {
+                      Area area = new Area(x, y, w, 18, action);
+                      areas.add(area);
+                      g.fill(x, y, x + w, y + 18, area.has(mouseX, mouseY) ? 0xF02A2A3A : 0xF012121A);
+                      if (on) g.fill(x, y, x + 3, y + 18, accent(y / 8));
+                      g.drawString(font, font.plainSubstrByWidth(label, w - 10), x + 7, y + 5,
+                              on ? 0xFFFFFFFF : 0xFF9999AA);
+                  }
+
+                  void area(int x, int y, int w, int h, Runnable action) {
+                      areas.add(new Area(x, y, w, h, action));
+                  }
+
+                  @Override
+                  public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                      for (int i = areas.size() - 1; i >= 0; i--) {
+                          Area area = areas.get(i);
+                          if (area.has(event.x(), event.y())) {
+                              area.action().run();
+                              return true;
+                          }
+                      }
+                      return super.mouseClicked(event, doubleClick);
+                  }
+
+                  @Override
+                  public boolean keyPressed(KeyEvent event) {
+                      if (guiKey.matches(event) && !(getFocused() instanceof EditBox)) {
+                          onClose();
+                          return true;
+                      }
+                      return super.keyPressed(event);
+                  }
+
+                  @Override
+                  public boolean isPauseScreen() { return false; }
+              }
+
+              private class ClickGui extends Menu {
+                  ClickGui() {
+                      super("Slate ESP");
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, int mouseX, int mouseY) {
+                      int w = 112, left = (width - (w * 3 + 12)) / 2, top = Math.max(20, height / 2 - 70);
+                      g.drawCenteredString(font, "S L A T E   E S P", width / 2, top - 14, accent(0));
+                      int bottom = top;
+                      for (int p = 0; p < PANELS.length; p++) {
+                          int x = left + p * (w + 6), y = top;
+                          g.fill(x, y, x + w, y + 18, 0xFF1B1B27);
+                          g.fill(x, y + 16, x + w, y + 18, accent(p * 4));
+                          g.drawCenteredString(font, PANELS[p], x + w / 2, y + 4, 0xFFFFFFFF);
+                          y += 18;
+                          for (Module m : Module.values()) {
+                              if (m.panel != p) continue;
+                              button(g, mouseX, mouseY, x, y, w, m.title, m.on, () -> toggle(m));
+                              y += 18;
+                          }
+                          bottom = Math.max(bottom, y);
+                      }
+                      button(g, mouseX, mouseY, left, bottom + 6, w * 2, "Выбрать блоки (" + selected.size() + ")",
+                              true, () -> minecraft.setScreen(new BlockMenu()));
+                      button(g, mouseX, mouseY, left + w * 2 + 12, bottom + 6, w, "Настройки",
+                              true, () -> minecraft.setScreen(new SettingsMenu()));
+                  }
+              }
+
+              private class SettingsMenu extends Menu {
+                  SettingsMenu() {
+                      super("Настройки");
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, int mouseX, int mouseY) {
+                      int w = 160, left = width / 2 - w - 3, top = 22;
+                      g.drawCenteredString(font, "НАСТРОЙКИ (нажимай, чтобы менять)", width / 2, 8, accent(0));
+                      int i = 0;
+                      for (Setting s : Setting.values()) {
+                          button(g, mouseX, mouseY, left + (i % 2) * (w + 6), top + (i / 2) * 20, w,
+                                  s.title + ": " + s.value(), true, () -> {
+                                      s.index = (s.index + 1) % s.values.length;
+                                      if (s == Setting.RANGE) rescan();
+                                      save();
+                                  });
+                          i++;
+                      }
+                      button(g, mouseX, mouseY, width / 2 - 50, top + ((i + 1) / 2) * 20 + 4, 100, "Назад",
+                              false, () -> minecraft.setScreen(new ClickGui()));
+                  }
+              }
+
+              private class BlockMenu extends Menu {
+                  private String query = "";
+                  private int page = 0;
+                  private int pages = 1;
+                  private boolean onlySelected = false;
+                  private List<Block> shown = new ArrayList<>();
+
+                  BlockMenu() {
+                      super("Блоки");
+                  }
+
+                  @Override
+                  protected void init() {
+                      EditBox search = new EditBox(font, width / 2 - 165, 4, 180, 18, Component.literal("Поиск"));
+                      search.setHint(Component.literal("Поиск: diamond, сланец..."));
+                      search.setValue(query);
+                      search.setResponder(text -> {
+                          query = text;
+                          page = 0;
+                          filter();
+                      });
+                      addRenderableWidget(search);
+                      filter();
+                  }
+
+                  private void filter() {
+                      String q = query.toLowerCase(Locale.ROOT).trim();
+                      shown = new ArrayList<>();
+                      for (Block block : BuiltInRegistries.BLOCK) {
+                          if (block == Blocks.AIR || block == Blocks.CAVE_AIR || block == Blocks.VOID_AIR) continue;
+                          if (onlySelected && !selected.containsKey(block)) continue;
+                          if (path(block).contains(q) || block.getName().getString().toLowerCase(Locale.ROOT).contains(q)) {
+                              shown.add(block);
+                          }
+                      }
+                  }
+
+                  private void changed() {
+                      rescan();
+                      filter();
+                      save();
+                  }
+
+                  @Override
+                  void draw(GuiGraphics g, int mouseX, int mouseY) {
+                      int left = width / 2 - 165;
+                      button(g, mouseX, mouseY, left + 184, 4, 90, "Выбранные", onlySelected, () -> {
+                          onlySelected = !onlySelected;
+                          page = 0;
+                          filter();
+                      });
+                      button(g, mouseX, mouseY, left + 278, 4, 52, "Назад", false,
+                              () -> minecraft.setScreen(new ClickGui()));
+
+                      String[][] presets = {{"+ Руды", "ores"}, {"+ Сундуки", "storage"},
+                              {"+ Редкое", "rare"}, {"+ Сланцы", "slate"}};
+                      for (int i = 0; i < presets.length; i++) {
+                          String id = presets[i][1];
+                          button(g, mouseX, mouseY, left + i * 67, 25, 64, presets[i][0], false, () -> {
+                              preset(id);
+                              changed();
+                          });
+                      }
+                      button(g, mouseX, mouseY, left + 268, 25, 62, "Очистить", false, () -> {
+                          selected.clear();
+                          changed();
+                      });
+
+                      int rows = Math.max(1, (height - 74) / 20);
+                      int perPage = rows * 2;
+                      pages = Math.max(1, (shown.size() + perPage - 1) / perPage);
+                      page = Math.min(page, pages - 1);
+                      for (int i = 0; i < perPage && page * perPage + i < shown.size(); i++) {
+                          Block block = shown.get(page * perPage + i);
+                          int x = left + (i % 2) * 167, y = 48 + (i / 2) * 20;
+                          boolean on = selected.containsKey(block);
+                          button(g, mouseX, mouseY, x, y, 163, "     " + block.getName().getString(), on, () -> {
+                              if (selected.containsKey(block)) selected.remove(block);
+                              else select(block);
+                              changed();
+                          });
+                          g.renderItem(new ItemStack(block.asItem()), x + 6, y + 1);
+                          if (on) {
+                              // квадратик справа: тап меняет цвет
+                              g.fill(x + 147, y + 3, x + 160, y + 15, selected.get(block));
+                              area(x + 143, y, 20, 18, () -> {
+                                  int next = 0;
+                                  for (int k = 0; k < PALETTE.length; k++) {
+                                      if (PALETTE[k] == selected.get(block)) next = (k + 1) % PALETTE.length;
+                                  }
+                                  selected.put(block, PALETTE[next]);
+                                  save();
+                              });
+                          }
+                      }
+
+                      button(g, mouseX, mouseY, width / 2 - 110, height - 22, 60, "< Пред", false,
+                              () -> page = (page + pages - 1) % pages);
+                      g.drawCenteredString(font, (page + 1) + " / " + pages, width / 2, height - 17, 0xFFFFFFFF);
+                      button(g, mouseX, mouseY, width / 2 + 50, height - 22, 60, "След >", false,
+                              () -> page = (page + 1) % pages);
+                  }
+
+                  @Override
+                  public boolean mouseScrolled(double mouseX, double mouseY, double dx, double dy) {
+                      page = Math.floorMod(page - (int) Math.signum(dy), pages);
+                      return true;
+                  }
+              }
+
+              private static Path configFile() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("slateesp.properties");
+              }
+
+              private void load() {
+                  Properties props = new Properties();
+                  try (Reader in = Files.newBufferedReader(configFile())) {
+                      props.load(in);
+                  } catch (IOException ignored) {
+                      select(Blocks.COBBLED_DEEPSLATE);   // первый запуск
+                      return;
+                  }
+                  for (Module m : Module.values()) {
+                      m.on = Boolean.parseBoolean(props.getProperty(m.name(), String.valueOf(m.on)));
+                  }
+                  for (Setting s : Setting.values()) {
+                      try {
+                          int i = Integer.parseInt(props.getProperty("set." + s.name(), String.valueOf(s.index)));
+                          if (i >= 0 && i < s.values.length) s.index = i;
+                      } catch (NumberFormatException ignored) {
+                          // оставляем значение по умолчанию
+                      }
+                  }
+                  String saved = props.getProperty("blocks");
+                  if (saved == null) {
+                      select(Blocks.COBBLED_DEEPSLATE);
+                      return;
+                  }
+                  for (String entry : saved.split(";")) {
+                      String[] parts = entry.split("=");
+                      if (parts.length != 2) continue;
+                      Block b = block(parts[0]);
+                      if (b == Blocks.AIR) continue;
+                      try {
+                          selected.put(b, (int) Long.parseLong(parts[1], 16));
+                      } catch (NumberFormatException ignored) {
+                          select(b);
+                      }
+                  }
+              }
+
+              private void save() {
+                  Properties props = new Properties();
+                  for (Module m : Module.values()) props.setProperty(m.name(), String.valueOf(m.on));
+                  for (Setting s : Setting.values()) props.setProperty("set." + s.name(), String.valueOf(s.index));
+                  StringBuilder blocks = new StringBuilder();
+                  selected.forEach((b, color) -> blocks.append(BuiltInRegistries.BLOCK.getKey(b))
+                          .append('=').append(Integer.toHexString(color)).append(';'));
+                  props.setProperty("blocks", blocks.toString());
+                  try (Writer out = Files.newBufferedWriter(configFile())) {
+                      props.store(out, "Slate ESP");
+                  } catch (IOException ignored) {
+                      // настройки просто не сохранятся
                   }
               }
           }
